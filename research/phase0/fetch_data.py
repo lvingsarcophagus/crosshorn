@@ -34,6 +34,13 @@ END = int((datetime.datetime.fromisoformat(CFG["fetched_to_utc"])
            + datetime.timedelta(days=1)).timestamp() * 1000) - 1
 LOG = {"fetched_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
        "series": {}}
+_existing_log = os.path.join(HERE, "data", "fetch_log.json")
+if os.path.exists(_existing_log):
+    try:
+        with open(_existing_log) as f:
+            LOG["series"] = json.load(f).get("series", {})
+    except Exception:
+        pass
 ERRORS = []
 
 
@@ -119,7 +126,10 @@ def bybit_kline(coin):
 
 def bybit_oi(coin):
     s = coin + "USDT"; rows = []
-    for a, b in chunks(20):  # 480h < limit 500
+    # NOTE (found 2026-12-31): despite limit=500, this endpoint returns at
+    # most 200 rows per call (the LAST 200h of the window). 20d chunks left
+    # 280h gaps. 8d chunks (192h) stay safely under the cap.
+    for a, b in chunks(8):
         u = (f"{BYBIT}/v5/market/open-interest?category=linear&symbol={s}"
              f"&intervalTime=1h&limit=500&startTime={a}&endTime={b}")
         for it in get(u)["result"]["list"]:
@@ -210,15 +220,18 @@ def hl_funding(coin):
 
 
 def hl_candles(coin):
+    # NOTE (found 2026-12-31): HL 1h candles only retain the last ~5000
+    # hours (~208d); older windows return []. 1d candles cover the full
+    # range in one call, which suffices for the price cross-check.
     rows = []
-    for a, b in chunks(180):
+    for a, b in chunks(1000):
         for it in post(HL, {"type": "candleSnapshot",
-                            "req": {"coin": coin, "interval": "1h",
+                            "req": {"coin": coin, "interval": "1d",
                                     "startTime": a, "endTime": b}}):
             rows.append([int(it["t"]), float(it["o"]), float(it["h"]),
                          float(it["l"]), float(it["c"]), float(it["v"])])
         time.sleep(0.1)
-    write_csv(f"hl_candle1h_{coin}.csv",
+    write_csv(f"hl_candle1d_{coin}.csv",
               ["ts_ms", "open", "high", "low", "close", "volume"], rows)
 
 
@@ -279,7 +292,8 @@ def eth_gas_samples():
         else:
             blk = eth_rpc("eth_getBlockByNumber", [hex(n), False])
             ts_ms = int(blk["timestamp"], 16) * 1000
-            fee = int(blk.get("baseFeePerLondon", "0x0"), 16)
+            # publicnode names it baseFeePerGas (not baseFeePerLondon)
+            fee = int(blk.get("baseFeePerLondon") or blk.get("baseFeePerGas") or "0x0", 16)
             w.writerow([n, ts_ms, fee]); f.flush(); done[n] = ts_ms
             time.sleep(0.05)
         if ts_ms < START:
@@ -311,7 +325,7 @@ def main():
     elif args.series:
         jobs.append((args.series, SERIES[args.series]))
     else:
-        jobs = list(SERIES.items())
+        jobs = list(SERIES.items()) + [(n, None) for n in SINGLE]
     for name, fn in jobs:
         if name in SINGLE:
             try:
@@ -329,7 +343,7 @@ def main():
                 "binance_kline": f"binance_kline1h_{coin}USDT.csv",
                 "binance_vision_metrics": f"binance_vision_metrics_{coin}USDT.csv",
                 "hl_funding": f"hl_funding_{coin}.csv",
-                "hl_candles": f"hl_candle1h_{coin}.csv",
+                "hl_candles": f"hl_candle1d_{coin}.csv",
             }.get(name)
             if expected and os.path.exists(os.path.join(RAW, expected)) \
                     and os.path.getsize(os.path.join(RAW, expected)) > 0:

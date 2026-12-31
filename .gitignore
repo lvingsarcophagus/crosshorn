@@ -4,3 +4,7 @@ __pycache__/
 # Phase 0 raw bulk downloads: regenerate with research/phase0/fetch_data.py
 research/phase0/data/raw/
 research/phase0/data/cache/
+
+# phase0 run logs (regenerable)
+research/phase0/data/*.log
+research/phase0/data/fetch_log.json

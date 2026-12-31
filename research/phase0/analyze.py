@@ -95,18 +95,28 @@ def groups(ts_list, gap_ms):
 def episode_metrics(rows, alert_key):
     """Alert episodes (7d merge) hit if an event ts falls within 72h of
     episode start; event clusters (7d merge) recalled if an alert ts
-    falls in the 72h before the cluster's first event ts."""
-    ev_ts = sorted(r["ts_ms"] for r in rows if r.get(EVENT))
-    al_ts = sorted(r["ts_ms"] for r in rows if r.get(alert_key))
-    eps = groups(al_ts, 7 * 24 * H)
-    clusters = groups(ev_ts, 7 * 24 * H)
-    hit = sum(1 for ep in eps if any(ep[0] <= e <= ep[0] + 72 * H for e in ev_ts))
-    recalled = sum(1 for c in clusters
-                   if any(c[0] - 72 * H <= a <= c[0] for a in al_ts))
-    return {"alert_episodes": len(eps), "episodes_hit": hit,
-            "episode_precision": round(hit / len(eps), 4) if eps else 0.0,
-            "event_clusters": len(clusters), "clusters_recalled": recalled,
-            "episode_recall": round(recalled / len(clusters), 4) if clusters else 0.0}
+    falls in the 72h before the cluster's first event ts.
+    Computed per coin and summed, so pooled sets don't merge episodes
+    across symbols (bug fixed 2026-12-31; per-coin numbers unchanged)."""
+    tot = {"alert_episodes": 0, "episodes_hit": 0, "event_clusters": 0,
+           "clusters_recalled": 0}
+    for coin in sorted({r["coin"] for r in rows}):
+        sub = [r for r in rows if r["coin"] == coin]
+        ev_ts = sorted(r["ts_ms"] for r in sub if r.get(EVENT))
+        al_ts = sorted(r["ts_ms"] for r in sub if r.get(alert_key))
+        eps = groups(al_ts, 7 * 24 * H)
+        clusters = groups(ev_ts, 7 * 24 * H)
+        tot["alert_episodes"] += len(eps)
+        tot["episodes_hit"] += sum(
+            1 for ep in eps if any(ep[0] <= e <= ep[0] + 72 * H for e in ev_ts))
+        tot["event_clusters"] += len(clusters)
+        tot["clusters_recalled"] += sum(
+            1 for c in clusters if any(c[0] - 72 * H <= a <= c[0] for a in al_ts))
+    tot["episode_precision"] = (round(tot["episodes_hit"] / tot["alert_episodes"], 4)
+                                if tot["alert_episodes"] else 0.0)
+    tot["episode_recall"] = (round(tot["clusters_recalled"] / tot["event_clusters"], 4)
+                             if tot["event_clusters"] else 0.0)
+    return tot
 
 
 def eval_subset(rows, label):
@@ -203,8 +213,10 @@ def cross_checks():
     res = {}
     for coin in CFG["symbols"]:
         s = coin + "USDT"
-        byb = load_map(f"bybit_funding_{s}.csv", "ts_ms", "funding_rate")
-        bnb = load_map(f"binance_funding_{s}.csv", "ts_ms", "funding_rate")
+        # Join on whole seconds: ~890 Binance funding stamps are offset by
+        # 1ms (...001), which breaks an exact-ms join (found 2026-12-31).
+        byb = {t // 1000: v for t, v in load_map(f"bybit_funding_{s}.csv", "ts_ms", "funding_rate").items()}
+        bnb = {t // 1000: v for t, v in load_map(f"binance_funding_{s}.csv", "ts_ms", "funding_rate").items()}
         common = sorted(set(byb) & set(bnb))
         if common:
             res[f"{coin}_binance_vs_bybit_funding"] = {
@@ -213,10 +225,10 @@ def cross_checks():
         hl = {}
         with open(os.path.join(RAW, f"hl_funding_{coin}.csv"), newline="") as f:
             for r in csv.DictReader(f):
-                hl[int(r["ts_ms"] // 3600000)] = float(r["funding_rate_1h"])
+                hl[int(r["ts_ms"]) // 3600000] = float(r["funding_rate_1h"])
         xs, ys = [], []
-        for t in common:
-            block = range(t // 3600000 - 8, t // 3600000)
+        for t in common:  # t is in whole seconds here
+            block = range(t // 3600 - 8, t // 3600)
             vals = [hl[h] for h in block if h in hl]
             if len(vals) >= 6:
                 xs.append(sum(vals)); ys.append(byb[t])
@@ -318,6 +330,13 @@ def main():
         if c:
             crashes[name] = c
             crash_info[name] = episode_lead(btc, c)
+    crash_info_by_coin = {}
+    for coin in CFG["symbols"]:
+        crows = [r for r in rows if r["coin"] == coin]
+        for name, (d0, d1) in CFG["known_episodes_utc"].items():
+            c = find_crash_start(coin, d0, d1)
+            if c:
+                crash_info_by_coin[f"{coin}_{name}"] = episode_lead(crows, c)
     # calm descriptive: scored rows with no 5%-24h and no 10%-72h event
     calm = [r for r in btc if r.get("score") is not None and r.get("sensitivity_EVENT24_5") == 0
             and r.get("sensitivity_EVENT72_10") == 0]
@@ -340,6 +359,7 @@ def main():
     M = {"formula_version": CFG["formula_version"], "threshold_elevated": THRESH,
          "results": results, "train_fitted_threshold": {"p90_A_btc": round(fitted_thresh, 1) if fitted_thresh else None, "by_split": fitted},
          "sensitivities_btc": sens, "crash_episodes_btc": crash_info,
+         "crash_episodes_by_coin": crash_info_by_coin,
          "calm_descriptive_btc": calm_stats, "cross_venue": cross,
          "eth_gas_confirmer": gas, "gate": gate}
     with open(os.path.join(HERE, "data", "metrics.json"), "w") as f:
@@ -388,7 +408,14 @@ def write_report(M, rows):
                       r["episodes_score47"]["episode_recall"]])
     L.append(fmt_table(["set", "n", "events", "P@47", "R@47", "F1@47", "AUC", "P(z>2)", "R(z>2)", "F1(z>2)", "epP", "epR"], trows))
     L.append("\nEpisode precision/recall merge alerts/events within 7 days (see analyze.py). "
-             "Timestamp-level recall counts every 8h row inside a crash window, so epR is the honest one.\n")
+             "Timestamp-level recall counts every 8h row inside a crash window, so epR is the honest one. "
+             "Episode precision is strict by construction: an alert episode counts as a hit only if an "
+             "event timestamp falls within 72h of the episode *start*. Because the frozen score sits ≥47 "
+             "in 37.6% of calm rows (below), episodes are long-lived and often start >72h before any event — "
+             "hence epP = 0.0 in B/C BTC even though some event rows are flagged (timestamp TPs exist) and "
+             "every event cluster is preceded by an alert within 72h (epR = 1.0). Read epP/epR together: "
+             "the rule is almost always 'on' somewhere near a crash, and also on most of the time otherwise. "
+             "That persistence is exactly the false-alarm problem the gate's precision criterion catches.\n")
     L.append("## Sensitivity (BTC)\n")
     srows = []
     for k, v in M["sensitivities_btc"].items():
@@ -406,6 +433,16 @@ def write_report(M, rows):
     L.append(fmt_table(["episode", "crash_start", "prior_peak_close", "first≥47 in prior30d", "lead_h", "score@cross", "z@cross", "maxScore72h", "elevated72h"], erows))
     L.append("\nCrash start = first hourly low ≥7% below the running peak close in the episode window "
              "(algorithm in `find_crash_start`). Lead time is measured to that hour.\n")
+    arows = []
+    for key, c in M["crash_episodes_by_coin"].items():
+        arows.append([key, c["crash_start"], c["first_elevated_in_prior30d"],
+                      c["max_score_prior72h"], f"{c['n_elevated_prior72h']}/{c['n_prior72h_rows']}"])
+    L.append("Same case studies per coin (descriptive; the gate is BTC only):\n")
+    L.append(fmt_table(["coin_episode", "crash_start", "first≥47 prior30d", "maxScore72h", "elevated72h"], arows))
+    L.append("\nNote the asymmetry the aggregate thesis hides: in Oct 2025 BTC on Bybit was not stretched "
+             "(funding pinned near 0.01%/8h, L/S ≈1.0–1.4, score <47 throughout the prior 72h), while "
+             "ETH/SOL long/short ratios were 2.3–3.6 and their scores were elevated. Dec 2024 BTC was the "
+             "mirror image: strongly elevated for days before the flash crash.\n")
     cal = M["calm_descriptive_btc"]
     L.append("## Calm-period false alarms (descriptive, BTC, all splits)\n")
     L.append(f"Rows with no ≥5% drop in 24h and no ≥10% in 72h: n={cal['n_btc']}, "
@@ -421,10 +458,18 @@ def write_report(M, rows):
     L.append("## On-chain confirmer (Ethereum base fee, free public RPC, descriptive only)\n")
     L.append("```json\n" + json.dumps(M["eth_gas_confirmer"], indent=1) + "\n```\n")
     L.append("Gas is a regime filter in the brief, never a score input — it is excluded from the gate above.\n")
-    L.append("## Data inventory\n")
-    L.append("```json\n" + json.dumps(fetch_log.get("series", {}), indent=1) + "\n```\n")
+    L.append("## Data inventory (counted from raw CSVs at analysis time)\n")
+    inv = {}
+    raw_dir = os.path.join(HERE, "data", "raw")
+    for fn in sorted(os.listdir(raw_dir)):
+        if not fn.endswith(".csv"):
+            continue
+        with open(os.path.join(raw_dir, fn), newline="") as f:
+            n = sum(1 for _ in f) - 1
+        inv[fn] = max(n, 0)
+    L.append("```json\n" + json.dumps(inv, indent=1) + "\n```\n")
     if fetch_log.get("errors"):
-        L.append(f"Fetch errors: {fetch_log['errors']}\n")
+        L.append(f"Fetch errors (last fetch run): {fetch_log['errors']}\n")
     scored = sum(1 for r in rows if r.get("score") is not None)
     L.append(f"Feature rows: {len(rows)} total, {scored} with a score "
              f"(missing = warm-up or stale/missing component → no signal, by design).\n")
@@ -436,6 +481,7 @@ def write_report(M, rows):
         "Bybit long/short is account-count based; Binance Vision `count_long_short_ratio` agrees in spirit but is a different population. Crowding is venue-relative, not universal.",
         "OI component uses coin-denominated OI growth (signed); OI growth from short-building during a fall also raises it. Documented simplification, frozen pre-test.",
         "Binance Vision metrics timestamps are naive UTC (assumption, stated in fetch_data.py).",
+        "Cross-venue OI agreement is segment-dependent: pooled Vision-vs-Bybit BTC OI level correlation is 0.25, but Oct 2025 alone is 0.87 while Dec 2024 is 0.07 (Binance OI rose into Dec 5 2024 as Bybit OI stayed flat). Per the brief's feed-health rule, such disagreement must degrade a live signal to 'no signal' rather than be averaged away — venue-specific OI definitions differ.",
         "This is an alert backtest, not a P&L backtest: no trades are simulated, so fees/spread/slippage do not enter. Any future de-risking claim needs its own costs model (Phase 3, own account only).",
         "Regulatory note: nothing here is financial advice or a personalised recommendation. The Lithuanian counsel call is a parallel owner task (PLAN.md), not discharged by this report."]:
         L.append(f"- {item}")
