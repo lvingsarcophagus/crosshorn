@@ -1,0 +1,35 @@
+{
+  "phase": 0,
+  "formula_version": "score_v0_phase0_2026-12-31",
+  "fetched_from_utc": "2023-10-01",
+  "fetched_to_utc": "2026-12-31",
+  "warmup_days": 90,
+  "symbols": ["BTC", "ETH", "SOL"],
+  "primary_venue_for_score": "bybit_linear",
+  "cross_check_venues": ["binance_usdm", "hyperliquid"],
+  "score_weights_full_brief": {"funding": 0.40, "oi": 0.25, "crowding": 0.20, "proximity": 0.15},
+  "score_weights_phase0_renormalised": {"funding": 0.4705882353, "oi": 0.2941176471, "crowding": 0.2352941176},
+  "score_weights_funding_oi_only": {"funding": 0.6153846154, "oi": 0.3846153846},
+  "funding_z_window_obs": 270,
+  "funding_z_min_obs": 180,
+  "funding_norm_divisor_z": 3.0,
+  "oi_norm24_slope_per_fraction": 500.0,
+  "oi_norm7d_slope_per_fraction": 250.0,
+  "crowding_norm_divisor_ln": 0.6931471805599453,
+  "thresholds": {"ELEVATED": 47, "HIGH": 65, "EXTREME": 80},
+  "baseline_rule": "signed funding z90 > 2",
+  "splits_utc": {
+    "A_fit_sanity": ["2024-01-01", "2025-01-01"],
+    "B_test_unseen": ["2025-01-01", "2025-10-01"],
+    "C_confirm": ["2025-10-01", "2027-01-01"]
+  },
+  "event_definitions": {
+    "primary_EVENT24_7": {"horizon_h": 24, "drop_fraction": 0.07},
+    "sensitivity_EVENT24_5": {"horizon_h": 24, "drop_fraction": 0.05},
+    "sensitivity_EVENT72_10": {"horizon_h": 72, "drop_fraction": 0.10}
+  },
+  "known_episodes_utc": {
+    "dec2024_flash_crash": ["2024-12-01", "2024-12-10"],
+    "oct2025_cascade": ["2025-10-01", "2025-10-20"]
+  }
+}

@@ -1,0 +1,6 @@
+__pycache__/
+.venv/
+.ipynb_checkpoints/
+# Phase 0 raw bulk downloads: regenerate with research/phase0/fetch_data.py
+research/phase0/data/raw/
+research/phase0/data/cache/
